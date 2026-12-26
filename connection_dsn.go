@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -85,7 +86,7 @@ func (o ConnectionOptions) poolConfig() (*pgxpool.Config, error) {
 	}
 	cfg, err := pgxpool.ParseConfig(connString)
 	if err != nil {
-		return nil, parseConfigError(err)
+		return nil, parseConfigError(err, o.ExtraKeywords["sslpassword"])
 	}
 	if o.Password != "" {
 		cfg.ConnConfig.Password = o.Password
@@ -102,14 +103,22 @@ func (o ConnectionOptions) poolConfig() (*pgxpool.Config, error) {
 // parseConfigError is poolConfig's error for a ParseConfig failure: pgx's
 // text, which redacts the passwords it recognises, and its cause (a missing
 // service, an unreadable certificate), but not the *pgconn.ParseConfigError
-// itself, whose ConnString is unredacted.
-func parseConfigError(err error) error {
+// itself, whose ConnString is unredacted. An ExtraKeywords sslpassword is
+// masked in the text as connString wrote it, since pgx's redaction can stop
+// short of a quoted value's end; pgx masks a URI's itself.
+func parseConfigError(err error, sslpassword string) error {
 	pce, ok := errors.AsType[*pgconn.ParseConfigError](err)
 	if !ok {
 		return invalidf("pgmo: connection options: %w", err)
 	}
+	quoted := func(cs string) string { return pgconn.NewParseConfigError(cs, "", nil).Error() }
+	cs := pce.ConnString
+	if sslpassword != "" {
+		cs = strings.ReplaceAll(cs, "sslpassword="+quoteKeywordValue(sslpassword), "sslpassword="+MaskedPassword)
+	}
+	text := strings.Replace(pce.Error(), quoted(pce.ConnString), quoted(cs), 1)
 	return &refusalError{
-		msg:   "pgmo: connection options: " + pce.Error(),
+		msg:   "pgmo: connection options: " + text,
 		kind:  ErrInvalidRequest,
 		cause: pce.Unwrap(),
 	}
@@ -119,7 +128,10 @@ func parseConfigError(err error) error {
 // but Password written after it, in ConnString's own form (keyword/value or
 // URI), so that the field wins: pgx keeps the last value of a repeated
 // keyword in both forms, and in a URI a query parameter over the host, port,
-// user and database the URI's authority names.
+// user and database the URI's authority names. ExtraKeywords follow the
+// fields; with them, a keyword/value ConnString ending in a keyword with no
+// value gets an empty quoted value first, or that keyword would take the next one as
+// its value.
 func (o ConnectionOptions) connString() (string, error) {
 	if err := o.validate(); err != nil {
 		return "", err
@@ -134,6 +146,13 @@ func (o ConnectionOptions) connString() (string, error) {
 		b.Reset()
 		b.WriteString(o.ConnString[:len(o.ConnString)-1])
 	}
+	if !uri && len(o.ExtraKeywords) > 0 {
+		// The text parses with "''" after it only if it ends in a keyword
+		// with no value, which would take the next keyword written for it.
+		if _, err := parseKeywordValueConnString(b.String() + " ''"); err == nil {
+			b.WriteString("''")
+		}
+	}
 	sep := " "
 	if uri {
 		sep = "&"
@@ -141,19 +160,21 @@ func (o ConnectionOptions) connString() (string, error) {
 			sep = "?"
 		}
 	}
-	for _, k := range slices.Sorted(maps.Keys(kv)) {
-		if b.Len() > 0 {
-			b.WriteString(sep)
-		}
-		if uri {
-			sep = "&"
-			b.WriteString(uriEscape(k))
-			b.WriteString("=")
-			b.WriteString(uriEscape(kv[k]))
-		} else {
-			b.WriteString(k)
-			b.WriteString("=")
-			b.WriteString(quoteKeywordValue(kv[k]))
+	for _, m := range []map[string]string{kv, o.ExtraKeywords} {
+		for _, k := range slices.Sorted(maps.Keys(m)) {
+			if b.Len() > 0 {
+				b.WriteString(sep)
+			}
+			if uri {
+				sep = "&"
+				b.WriteString(uriEscape(k))
+				b.WriteString("=")
+				b.WriteString(uriEscape(m[k]))
+			} else {
+				b.WriteString(k)
+				b.WriteString("=")
+				b.WriteString(quoteKeywordValue(m[k]))
+			}
 		}
 	}
 	return b.String(), nil
@@ -217,7 +238,57 @@ func (o ConnectionOptions) validate() error {
 	if (o.SSLCert == "") != (o.SSLKey == "") {
 		return invalidf("pgmo: connection options: ConnectionOptions.SSLCert and SSLKey are set together or not at all")
 	}
-	return o.validateParams()
+	if err := o.validateParams(); err != nil {
+		return err
+	}
+	return o.validateExtraKeywords()
+}
+
+// validateExtraKeywords refuses an ExtraKeywords key that is malformed, that
+// a field or Params also sets, sslmode included under a URI's "ssl" alias,
+// that names the same parameter as another key, or a password but an empty
+// one with Password unset, and a NUL byte in a value.
+func (o ConnectionOptions) validateExtraKeywords() error {
+	if len(o.ExtraKeywords) == 0 {
+		return nil
+	}
+	set := o.keywords()
+	seen := map[string]string{}
+	for _, k := range slices.Sorted(maps.Keys(o.ExtraKeywords)) {
+		v := o.ExtraKeywords[k]
+		lk := k
+		switch {
+		case k == "database":
+			lk = "dbname"
+		case k == "ssl" && isURI(o.ConnString):
+			lk = "sslmode"
+		}
+		_, isSet := set[lk]
+		switch {
+		case k == "" || strings.ContainsFunc(k, func(r rune) bool { return unicode.IsSpace(r) || strings.ContainsRune("='\"\x00", r) }):
+			return invalidf("pgmo: connection options: ConnectionOptions.ExtraKeywords key %q is malformed", k)
+		case isSet:
+			return invalidf("pgmo: connection options: ConnectionOptions.ExtraKeywords key %q is also set by a field or Params", k)
+		case seen[lk] != "":
+			return invalidf("pgmo: connection options: ConnectionOptions.ExtraKeywords keys %q and %q name the same parameter", seen[lk], k)
+		case k == "password" && (v != "" || o.Password != ""):
+			return invalidf("pgmo: connection options: ConnectionOptions.ExtraKeywords password is set; use Password")
+		case strings.IndexByte(v, 0) >= 0:
+			return invalidf("pgmo: connection options: ConnectionOptions.ExtraKeywords[%q] holds a NUL byte", k)
+		}
+		seen[lk] = k
+	}
+	return nil
+}
+
+// withoutKeys is a copy of m without keys, for a rebuild that sets their
+// field: the caller's map is never changed.
+func withoutKeys(m map[string]string, keys ...string) map[string]string {
+	m = maps.Clone(m)
+	for _, k := range keys {
+		delete(m, k)
+	}
+	return m
 }
 
 // validateParams refuses a Params key that is not a runtime parameter's name

@@ -89,7 +89,8 @@ github.com/radix29/pgmo
 variables), validates pgmo's fields first, and opens the pool for the
 requested database. `NewServer(ctx, Querier, ...ServerOption)` wraps an existing pool or other
 `Querier` (below); `Server.Pool()` returns a pool. The `ServerOption`s are the
-per-database limits (below).
+per-database limits and opener (Per-database pools) and the transport
+(Transport).
 
 `Server` (`server.go`, landed P2.2.1) holds the pool, `Version()` (the
 `server_version_num` read once, through `pg_catalog.current_setting`, by the
@@ -124,7 +125,8 @@ zero.
 parameter — `Host` (comma list), `Port`, `Database`, `User`, `Password`,
 `Service`, `SSLMode`, `SSLRootCert`, `SSLCert`/`SSLKey`, `ApplicationName`,
 `ConnectTimeout`, `TargetSessionAttrs` — plus `Params` (runtime parameters;
-a key a field controls is refused) and `ConnString` (keyword/value or URI).
+a key a field controls is refused), `ConnString` (keyword/value or URI) and
+`ExtraKeywords` (keywords written last, below).
 An empty field defers along libpq's order: field → `ConnString` → service
 file → `PG*` → `.pgpass`. `SSLMode` and `TargetSessionAttrs` are typed
 strings whose constants are tested against what `pgconn.ParseConfig` accepts.
@@ -150,6 +152,22 @@ refusing a field's keyword, a key given twice in different case, and
 `ConnString`. `TestConnectionKeywordsAreNotRuntimeParams` holds that list to
 pgx.
 
+`ExtraKeywords` are written after `ConnString` and the fields, an empty value
+as `''`, so it hides the service file and `PG*` (an empty password still
+leaves the `.pgpass` lookup to run, and an empty keyword/value `user` is
+dropped, as libpq does); a `ConnString` ending in a keyword with no value
+gets `''` first, or it would take the next keyword as its value.
+`validateExtraKeywords` refuses a malformed key, a key
+a field or `Params` sets (a runtime parameter in any case; URI `ssl` counts
+as `sslmode`), two keys naming one parameter (`database`/`dbname`), a
+non-empty `password` (use `Password`) and a NUL in a value. A rebuild that
+sets a field drops that field's keys from its own copy (`withoutKeys`):
+`PinnedTo` host/port/hostaddr (and `password` when it sets one), another
+database's `dbname`/`database`, the SASLprep retry's `password`.
+`ConnectionString` writes them too, `sslpassword` masked with the password;
+a parse error masks the `sslpassword=…` pair `connString` wrote, since pgx's
+redaction stops at an escaped quote (pgx masks a URI's itself).
+
 Where pgx differs from libpq (accepted, not worked around): no system-wide
 service file (`PGSYSCONFDIR`); one `.pgpass` lookup, for the first host, in a
 multi-host connection; `sslmode` is not checked when the host is a Unix
@@ -173,7 +191,9 @@ fields (runtime parameters to `Params`, whatever no field holds — a
 connection keyword such as `passfile`, or hosts on different ports — left in
 `ConnString`) without resolving anything; `ConnectionString(mask)` writes
 `ConnString` with the fields over it as one keyword/value string, quoted only
-where libpq needs it, the password as `MaskedPassword` on request. The parser
+where libpq needs it, the password as `MaskedPassword` on request.
+`ConnectionStringKeys` names the keywords a string sets, never their values,
+so a caller can tell an empty `service=` from none. The parser
 is pgx v5.13.0's keyword/value and URI parsers ported (pgx exports neither
 without its env/service/passfile merge). `TestConnectionStringAgreesWithPgx`
 is the oracle: pgx's `ParseConfig` of the input, of the parsed fields and of
@@ -231,6 +251,32 @@ reopen, caps and hooks of derived pools, Close, refusals); pgmotest's
 `TestDatabasePoolsUnderConcurrency` runs 16 goroutines over 5 databases under
 a cap of 2 with `-race`; `TestLiveDatabasePools` checks sessions in
 `pg_stat_activity` on pg15–pg18.
+
+### Transport (`transport.go`)
+
+Added for pgMS's SSH tunnel. `WithTransport(dial, lookup)` makes every
+connection a `Connect`ed Server dials go through the caller's `DialFunc`
+and `LookupFunc`; `Transported()` reports it. `attemptConfig` applies it
+wherever a configuration is built: the first attempt, the SASLprep retry
+(28P01, the normalized password), and the rebuild pinned to the answering
+host — and `serverConfig`, so another database's pool uses it as well. Under
+a transport a pool has no `MinConns`/`MinIdleConns` (nothing dialled ahead of
+a statement), and `PrepareConn` refuses to lend a connection whose transport,
+under its `*tls.Conn` layers, is a `RetiredConn` that has retired; pgxpool
+then destroys it and acquires another.
+
+A failed attempt's pool is discarded in the background (`discard`): its
+`Close` waits for a dial in flight, which a tunnel can hold. Without a
+transport it is closed inline, as before. `WithCleanupNotify` is told once
+per discarded pool, before that attempt returns, with a channel closed when
+the `Close` has finished; never for the returned Server's pool. So with one
+host a refused password with no retry notifies once, and one accepted at once
+never does; over several hosts the probe refuses it before any pool is built,
+and nothing is notified.
+`WithTransport` with `NewServer` (the caller owns the dialer) or with
+`WithDatabaseOpener` (whose pools pgmo does not build), and
+`WithCleanupNotify` without `WithTransport`, are refused with
+`ErrInvalidRequest`.
 
 ### The `Querier` seam
 

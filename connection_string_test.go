@@ -4,6 +4,7 @@ import (
 	"errors"
 	"maps"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -193,4 +194,34 @@ func configDiff(a, b *pgconn.Config) string {
 		return "runtime params differ"
 	}
 	return ""
+}
+
+// TestConnStringServiceKeyPresence: ConnectionStringKeys names each keyword
+// a string sets, an empty value included, as ParseConnectionString parses
+// it, and its error never quotes the password.
+func TestConnStringServiceKeyPresence(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		keys []string
+		opts ConnectionOptions
+	}{
+		{"service=x", []string{"service"}, ConnectionOptions{Service: "x"}},
+		{"service=''", []string{"service"}, ConnectionOptions{}},
+		{"postgres://h/db?service=", []string{"dbname", "host", "service"}, ConnectionOptions{Host: "h", Database: "db"}},
+		{"database=app", []string{"dbname"}, ConnectionOptions{Database: "app"}},
+		{"postgres://h/app", []string{"dbname", "host"}, ConnectionOptions{Host: "h", Database: "app"}},
+		{"host=h user=''", []string{"host"}, ConnectionOptions{Host: "h"}},
+	} {
+		if got, err := ConnectionStringKeys(tc.in); err != nil || !slices.Equal(got, tc.keys) {
+			t.Errorf("ConnectionStringKeys(%q) = %q, %v; want %q", tc.in, got, err, tc.keys)
+		}
+		if got, err := ParseConnectionString(tc.in); err != nil || !reflect.DeepEqual(got, tc.opts) {
+			t.Errorf("ParseConnectionString(%q) = %+v, %v; want %+v", tc.in, got, err, tc.opts)
+		}
+	}
+	for _, in := range []string{"host=db1 password='s3cret", "postgres://alice:s3cret%zz@db1/app"} {
+		if _, err := ConnectionStringKeys(in); !errors.Is(err, ErrInvalidRequest) || strings.Contains(err.Error(), "s3cret") {
+			t.Errorf("ConnectionStringKeys(%q): %v, want ErrInvalidRequest without the password", in, err)
+		}
+	}
 }

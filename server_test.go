@@ -2,6 +2,7 @@ package pgmo
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"net"
 	"strconv"
@@ -44,17 +45,28 @@ type fakeServer struct {
 	ignoreCancel   bool
 	onCancel       func() // when set, runs before a cancel request takes effect
 
+	// tls, when set, answers SSLRequest with S and serves TLS on it;
+	// tlsCancels counts the cancel requests that arrived under it.
+	tls        *tls.Config
+	tlsCancels int
+	// password, when set, is asked for in cleartext; any other is 28P01.
+	password string
+
 	done chan struct{} // closed when the test ends
 }
 
-// startFakeServer listens on a loopback port until the test ends.
-func startFakeServer(t *testing.T, version int) *fakeServer {
+// startFakeServer listens on a loopback port until the test ends, each of
+// set configuring f before it accepts.
+func startFakeServer(t *testing.T, version int, set ...func(f *fakeServer)) *fakeServer {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	f := &fakeServer{ln: ln, version: version, sleeping: map[uint32]chan struct{}{}, done: make(chan struct{})}
+	for _, s := range set {
+		s(f)
+	}
 	t.Cleanup(func() { close(f.done); ln.Close() })
 	go func() {
 		for {
@@ -101,12 +113,29 @@ func (f *fakeServer) serve(c net.Conn) {
 			return
 		}
 		if _, ok := msg.(*pgproto3.SSLRequest); ok {
-			if _, err := c.Write([]byte{'N'}); err != nil {
+			if f.tls == nil {
+				if _, err := c.Write([]byte{'N'}); err != nil {
+					return
+				}
+				continue
+			}
+			if _, err := c.Write([]byte{'S'}); err != nil {
 				return
 			}
+			tc := tls.Server(c, f.tls)
+			if tc.Handshake() != nil {
+				return
+			}
+			c = tc
+			be = pgproto3.NewBackend(c, c)
 			continue
 		}
 		if cr, ok := msg.(*pgproto3.CancelRequest); ok {
+			if _, ok := c.(*tls.Conn); ok {
+				f.mu.Lock()
+				f.tlsCancels++
+				f.mu.Unlock()
+			}
 			f.cancel(cr)
 			return
 		}
@@ -120,6 +149,9 @@ func (f *fakeServer) serve(c net.Conn) {
 	f.pids++
 	pid := f.pids
 	f.mu.Unlock()
+	if f.password != "" && !f.authenticate(be) {
+		return
+	}
 	be.Send(&pgproto3.AuthenticationOk{})
 	for _, p := range [][2]string{
 		{"server_version", "fake"}, {"client_encoding", "UTF8"},
@@ -175,6 +207,34 @@ func (f *fakeServer) serve(c net.Conn) {
 			return
 		}
 	}
+}
+
+// authenticate asks for the password in cleartext and, as a server does,
+// fails the login with 28P01 unless it is f.password.
+func (f *fakeServer) authenticate(be *pgproto3.Backend) bool {
+	be.Send(&pgproto3.AuthenticationCleartextPassword{})
+	if be.Flush() != nil || be.SetAuthType(pgproto3.AuthTypeCleartextPassword) != nil {
+		return false
+	}
+	msg, err := be.Receive()
+	if pm, ok := msg.(*pgproto3.PasswordMessage); err == nil && ok && pm.Password == f.password {
+		return true
+	}
+	be.Send(&pgproto3.ErrorResponse{Severity: "FATAL", SeverityUnlocalized: "FATAL", Code: "28P01", Message: "password authentication failed"})
+	be.Flush()
+	return false
+}
+
+// serverTLS is a TLS configuration on testCertificate, and the file holding
+// that certificate as the root a verify-full client needs.
+func serverTLS(t *testing.T) (cfg *tls.Config, rootCert string) {
+	t.Helper()
+	rootCert, keyFile, _ := testCertificate(t)
+	cert, err := tls.LoadX509KeyPair(rootCert, keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &tls.Config{Certificates: []tls.Certificate{cert}}, rootCert
 }
 
 // cancelKey is session pid's secret key, which a cancel request must repeat.

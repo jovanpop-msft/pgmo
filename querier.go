@@ -42,7 +42,7 @@ var (
 // Close(ctx) on a *pgx.Conn, Release() on a *pgxpool.Conn. A pgx.Tx has none
 // of these and is left to the caller, who began it.
 func releaseQuerier(q Querier) {
-	switch c := q.(type) {
+	switch c := rawQuerier(q).(type) {
 	case interface{ Close() }:
 		c.Close()
 	case interface{ Close(context.Context) error }:

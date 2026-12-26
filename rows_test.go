@@ -149,12 +149,14 @@ func TestFoundRow(t *testing.T) {
 // ============================================================
 
 // rawRowAccess lists, per file, the row access it may do itself: the
-// helpers' own bodies, and databaseQuerier, a Querier forwarding to the
-// pool it leases. Everything else reads through rows.go's helpers.
+// helpers' own bodies, databaseQuerier, a Querier forwarding to the pool it
+// leases, and errmap.go's, forwarding to the one it maps. Everything else
+// reads through rows.go's helpers.
 var rawRowAccess = map[string][]string{
 	"statement.go":      {".Query", ".QueryRow", "pgx.CollectRows", "queryRow"},
 	"rows.go":           {"query", "queryRow"},
 	"database_pools.go": {".Query", ".QueryRow"},
+	"errmap.go":         {".Query", ".QueryRow"},
 }
 
 // Every read goes through the helpers (CLAUDE.md § Conventions, Row

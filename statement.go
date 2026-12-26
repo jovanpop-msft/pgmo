@@ -139,7 +139,7 @@ func sendText(ctx context.Context, q Querier, stmt string, params, commit bool) 
 	case params:
 		results, err := conn.PgConn().Exec(ctx, stmt).ReadAll()
 		if err != nil {
-			return "", cancelCause(ctx, err)
+			return "", cancelCause(ctx, mapDriverError(tx, err))
 		}
 		if len(results) != 1 || len(results[0].Rows) != 1 || len(results[0].Rows[0]) != 1 {
 			return "", fmt.Errorf("want one value, got %d results: %w", len(results), pgx.ErrNoRows)
@@ -216,7 +216,7 @@ func copyIn(ctx context.Context, q Querier, stmt string, r io.Reader) (int64, er
 		return 0, err
 	}
 	tag, err := conn.PgConn().CopyFrom(ctx, r, stmt)
-	return endCopy(ctx, tx, tag.RowsAffected(), err)
+	return endCopy(ctx, tx, tag.RowsAffected(), mapDriverError(tx, err))
 }
 
 // copyOut runs stmt, a COPY … TO STDOUT, on q in a transaction of its own (a
@@ -232,5 +232,5 @@ func copyOut(ctx context.Context, q Querier, stmt string, w io.Writer) (int64, e
 		return 0, err
 	}
 	tag, err := conn.PgConn().CopyTo(ctx, w, stmt)
-	return endCopy(ctx, tx, tag.RowsAffected(), err)
+	return endCopy(ctx, tx, tag.RowsAffected(), mapDriverError(tx, err))
 }

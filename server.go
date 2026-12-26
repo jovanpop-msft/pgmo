@@ -85,7 +85,7 @@ func Connect(ctx context.Context, opts ConnectionOptions, sopts ...ServerOption)
 	if err != nil {
 		return nil, fmt.Errorf("pgmo: connect: %w", err)
 	}
-	cfg, err := opts.poolConfig()
+	cfg, err := attemptConfig(opts, so)
 	if err != nil {
 		return nil, err
 	}
@@ -94,7 +94,8 @@ func Connect(ctx context.Context, opts ConnectionOptions, sopts ...ServerOption)
 	if pge, ok := errors.AsType[*pgconn.PgError](err); ok && pge.Code == "28P01" {
 		if p := scram.Normalize(password); p != password {
 			opts.Password = p
-			if cfg, err := opts.poolConfig(); err == nil {
+			opts.ExtraKeywords = withoutKeys(opts.ExtraKeywords, "password")
+			if cfg, err := attemptConfig(opts, so); err == nil {
 				if s, err := connect(ctx, opts, cfg, so); err == nil {
 					return s, nil
 				}
@@ -111,13 +112,13 @@ func connect(ctx context.Context, opts ConnectionOptions, cfg *pgxpool.Config, s
 	if !ok {
 		ep, err = withRetry(ctx, func() (Endpoint, error) { return answeringEndpoint(ctx, cfg.ConnConfig) })
 		if err != nil {
-			return nil, fmt.Errorf("pgmo: connect: %w", err)
+			return nil, fmt.Errorf("pgmo: connect: %w", so.mapError(err))
 		}
 		pinned, err := opts.PinnedTo(ep)
 		if err != nil {
 			return nil, err
 		}
-		if cfg, err = pinned.poolConfig(); err != nil {
+		if cfg, err = attemptConfig(pinned, so); err != nil {
 			return nil, err
 		}
 	}
@@ -125,15 +126,44 @@ func connect(ctx context.Context, opts ConnectionOptions, cfg *pgxpool.Config, s
 	// ctx's deadline); the version read below makes the first connection.
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
-		return nil, fmt.Errorf("pgmo: connect: %w", err)
+		return nil, fmt.Errorf("pgmo: connect: %w", so.mapError(err))
 	}
 	s, err := newServer(ctx, pool, so)
 	if err != nil {
-		pool.Close()
+		so.discard(pool)
 		return nil, fmt.Errorf("pgmo: connect: %w", err)
 	}
 	s.connectOpts, s.endpoint = &opts, ep
 	return s, nil
+}
+
+// attemptConfig is the configuration of one Connect attempt on opts, under
+// so's transport if it has one.
+func attemptConfig(opts ConnectionOptions, so serverOptions) (*pgxpool.Config, error) {
+	cfg, err := opts.poolConfig()
+	if err != nil {
+		return nil, err
+	}
+	so.transport(cfg)
+	return cfg, nil
+}
+
+// discard closes the pool of a failed Connect attempt. Under a transport the
+// close, which waits for a dial in flight, runs in the background, and
+// WithCleanupNotify is told when it has finished.
+func (so serverOptions) discard(pool *pgxpool.Pool) {
+	if so.dial == nil {
+		pool.Close()
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		pool.Close()
+		close(done)
+	}()
+	if so.notify != nil {
+		so.notify(done)
+	}
 }
 
 // NewServer wraps an already-open Querier as a Server, reading the same
@@ -162,6 +192,9 @@ func NewServer(ctx context.Context, q Querier, opts ...ServerOption) (*Server, e
 	so, err := applyServerOptions(opts)
 	if err != nil {
 		return nil, fmt.Errorf("pgmo: new server: %w", err)
+	}
+	if so.dial != nil { // q's dialer is the caller's
+		return nil, invalidf("pgmo: new server: WithTransport requires Connect")
 	}
 	s, err := newServer(ctx, q, so)
 	if err != nil {
@@ -195,6 +228,7 @@ const versionQuery = `SELECT pg_catalog.current_setting('server_version_num')::i
 // error; the caller decides whose it is to close. Its error carries no
 // prefix.
 func newServer(ctx context.Context, q Querier, opts serverOptions) (*Server, error) {
+	q = opts.mapQuerier(q)
 	var num int
 	var database string
 	if err := queryRowScan(ctx, q, versionQuery, nil, &num, &database); err != nil {
@@ -268,7 +302,7 @@ func (s *Server) Querier() Querier { return s.q }
 // session of one's own, Stat, Config): the pool Connect opened, or the one
 // NewServer was given. nil when NewServer was given anything else.
 func (s *Server) Pool() *pgxpool.Pool {
-	p, _ := s.q.(*pgxpool.Pool)
+	p, _ := rawQuerier(s.q).(*pgxpool.Pool)
 	return p
 }
 

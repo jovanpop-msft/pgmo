@@ -94,6 +94,19 @@ func ParseConnectionString(s string) (ConnectionOptions, error) {
 	return o, nil
 }
 
+// ConnectionStringKeys is the keywords s sets, sorted, in libpq spelling
+// ("database" is "dbname"): names only, never values. It parses as
+// ParseConnectionString does, so a keyword with an empty value is present —
+// except a keyword/value "user", which, empty, is dropped, as libpq does.
+// The error wraps ErrInvalidRequest and never quotes a password.
+func ConnectionStringKeys(s string) ([]string, error) {
+	kv, err := parseConnString(s)
+	if err != nil {
+		return nil, err
+	}
+	return slices.Sorted(maps.Keys(kv)), nil
+}
+
 // takePort moves kv's port into o.Port. A list of ports (a URI's
 // "postgres://a:5432,b:5432", or "port=5432,5432") is one value when every
 // element is the same; an empty element is the default port, so ",5433"
@@ -130,10 +143,11 @@ func (o *ConnectionOptions) takePort(kv, rest map[string]string) error {
 
 // ConnectionString writes o as one keyword/value connection string, the
 // text psql takes: o.ConnString's parameters with every set field and
-// Params entry over them, as Connect resolves them before reading the
-// service file and the environment (which it does not read). Values are
-// quoted only where libpq needs it. With maskPassword, a password — the
-// field's, or one ConnString carries — is written as MaskedPassword.
+// Params entry over them, then ExtraKeywords, as Connect resolves them before
+// reading the service file and the environment (which it does not read).
+// Values are quoted only where libpq needs it. With maskPassword, a
+// password — the field's, or one ConnString carries — and an ExtraKeywords
+// sslpassword are written as MaskedPassword.
 //
 // The keywords come in a fixed order — host, port, dbname, user, password,
 // then the other field keywords, then the rest by name — so the same
@@ -150,8 +164,23 @@ func (o ConnectionOptions) ConnectionString(maskPassword bool) (string, error) {
 		return "", err
 	}
 	maps.Copy(kv, o.keywords())
+	for k, v := range o.ExtraKeywords {
+		if k == "database" {
+			k = "dbname"
+		}
+		if k == "ssl" && v == "true" && isURI(o.ConnString) {
+			k, v = "sslmode", "require" // as pgx reads it after a URI
+		}
+		if k == "user" && v == "" && !isURI(o.ConnString) {
+			continue // pgx drops an empty keyword/value user
+		}
+		kv[k] = v
+	}
 	if o.Password != "" {
 		kv["password"] = o.Password
+	}
+	if maskPassword && o.ExtraKeywords["sslpassword"] != "" {
+		kv["sslpassword"] = MaskedPassword
 	}
 	return renderKeywordValue(kv, maskPassword), nil
 }

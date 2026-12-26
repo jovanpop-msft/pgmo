@@ -140,6 +140,13 @@ type ConnectionOptions struct {
 	// parameter it sets yields to the same parameter set by a field, and
 	// wins over the service, the environment and the password file.
 	ConnString string
+
+	// ExtraKeywords are connection keywords written after ConnString and
+	// the fields, an empty value as ''. A key whose field is set, a key in
+	// Params, a non-empty password or a malformed key is refused. A rebuild
+	// that sets a field (another database, a password-file password) drops
+	// that field's keys from its own copy.
+	ExtraKeywords map[string]string
 }
 
 // SSLMode is libpq's sslmode: whether the connection uses TLS, and how much

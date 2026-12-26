@@ -55,6 +55,12 @@ type serverOptions struct {
 	maxConns    int
 	opener      DatabaseOpener
 	invalidOpts []string // refusals found while applying, reported by the constructor
+
+	dial   pgconn.DialFunc // WithTransport's; nil without it
+	lookup pgconn.LookupFunc
+	notify func(done <-chan struct{})
+
+	mapErr func(error) error // WithErrorMapper's; nil without it
 }
 
 // WithMaxDatabasePools sets how many other databases' Queriers the Server
@@ -108,10 +114,30 @@ func applyServerOptions(opts []ServerOption) (serverOptions, error) {
 		}
 		opt(&o)
 	}
+	if o.opener != nil && o.dial != nil {
+		o.invalidOpts = append(o.invalidOpts, "WithDatabaseOpener cannot be combined with WithTransport")
+	}
+	if o.notify != nil && o.dial == nil {
+		o.invalidOpts = append(o.invalidOpts, "WithCleanupNotify requires WithTransport")
+	}
 	if len(o.invalidOpts) > 0 {
 		return o, invalidf("%s", o.invalidOpts[0])
 	}
 	return o, nil
+}
+
+// transport puts so's transport, if any, under cfg: its dial and lookup, no
+// connection dialled ahead of a statement, and none lent once its
+// transport has retired.
+func (so serverOptions) transport(cfg *pgxpool.Config) {
+	if so.dial == nil {
+		return
+	}
+	cfg.ConnConfig.DialFunc, cfg.ConnConfig.LookupFunc = so.dial, so.lookup
+	cfg.MinConns, cfg.MinIdleConns = 0, 0
+	cfg.PrepareConn = func(_ context.Context, c *pgx.Conn) (bool, error) {
+		return !retiredTransport(c.PgConn().Conn()), nil
+	}
 }
 
 // databasePool is one other database's Querier in Server.pools.
@@ -135,7 +161,7 @@ func (p *databasePool) idle() bool {
 	if p.leases > 0 {
 		return false
 	}
-	switch q := p.q.(type) {
+	switch q := rawQuerier(p.q).(type) {
 	case *pgxpool.Pool:
 		return q.Stat().AcquiredConns() == 0
 	case interface{ Idle() bool }:
@@ -301,7 +327,7 @@ func (s *Server) openQuerier(ctx context.Context, name string) (Querier, error) 
 		if err != nil {
 			return nil, fmt.Errorf("pgmo: database %q: open: %w", name, err)
 		}
-		return q, nil
+		return s.opts.mapQuerier(q), nil
 	}
 	cfg, err := s.databasePoolConfig(name)
 	if err != nil {
@@ -309,9 +335,9 @@ func (s *Server) openQuerier(ctx context.Context, name string) (Querier, error) 
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
-		return nil, fmt.Errorf("pgmo: database %q: open: %w", name, err)
+		return nil, fmt.Errorf("pgmo: database %q: open: %w", name, s.opts.mapError(err))
 	}
-	return pool, nil
+	return s.opts.mapQuerier(pool), nil
 }
 
 // databasePoolConfig is the configuration of database name's pool:
@@ -341,13 +367,14 @@ func (s *Server) serverConfig(name, op string) (*pgxpool.Config, error) {
 	case s.connectOpts != nil:
 		o := *s.connectOpts
 		o.Database = name
+		o.ExtraKeywords = withoutKeys(o.ExtraKeywords, "dbname", "database")
 		// Valid when Connect took them; only the environment or a file
 		// changing since can fail here, and the error says which.
 		o, err := o.PinnedTo(s.endpoint)
 		if err != nil {
 			return nil, err
 		}
-		return o.poolConfig()
+		return attemptConfig(o, s.opts)
 	case s.Pool() != nil:
 		cfg := s.Pool().Config() // a copy
 		cfg.ConnConfig.Database = name

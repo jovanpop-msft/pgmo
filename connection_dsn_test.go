@@ -426,14 +426,15 @@ func TestConnectionKeywordsAreNotRuntimeParams(t *testing.T) {
 }
 
 // TestFieldKeywordsAreTheFields pins fieldKeywords to the fields: each named
-// field exists, and each field but ConnString and Params has a keyword.
+// field exists, and each field but ConnString, Params and ExtraKeywords has a
+// keyword.
 func TestFieldKeywordsAreTheFields(t *testing.T) {
 	named := map[string]bool{}
 	for _, f := range fieldKeywords {
 		named[f] = true
 	}
 	for _, f := range exportedFields(ConnectionOptions{}) {
-		if f == "ConnString" || f == "Params" {
+		if f == "ConnString" || f == "Params" || f == "ExtraKeywords" {
 			continue
 		}
 		if !named[f] {
@@ -524,9 +525,9 @@ func tlsShape(c *tls.Config) string {
 	}
 }
 
-// testCertificate writes a self-signed certificate and its key as PEM files
-// in a fresh directory, for the TLS fields to name, and returns their paths
-// and a pool holding the certificate.
+// testCertificate writes a self-signed certificate, valid for localhost and
+// 127.0.0.1, and its key as PEM files in a fresh directory, for the TLS
+// fields to name, and returns their paths and a pool holding the certificate.
 func testCertificate(t *testing.T) (certFile, keyFile string, pool *x509.CertPool) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -536,6 +537,8 @@ func testCertificate(t *testing.T) (certFile, keyFile string, pool *x509.CertPoo
 	tmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
 		Subject:               pkix.Name{CommonName: "pgmo test"},
+		DNSNames:              []string{"localhost"},
+		IPAddresses:           []net.IP{net.IPv4(127, 0, 0, 1)},
 		NotBefore:             time.Now().Add(-time.Hour),
 		NotAfter:              time.Now().Add(time.Hour),
 		IsCA:                  true,
@@ -653,6 +656,12 @@ func TestEveryFieldReachesPgx(t *testing.T) {
 		"Params": {
 			func(o *ConnectionOptions) { o.Params = map[string]string{"work_mem": "2MB"} }, nil,
 			func(c *pgconn.Config) string { return expect("work_mem", c.RuntimeParams["work_mem"], "2MB") },
+		},
+		"ExtraKeywords": {
+			func(o *ConnectionOptions) { o.ExtraKeywords = map[string]string{"application_name": "extra-app"} }, nil,
+			func(c *pgconn.Config) string {
+				return expect("application_name", c.RuntimeParams["application_name"], "extra-app")
+			},
 		},
 	}
 	for _, f := range exportedFields(ConnectionOptions{}) {
@@ -837,4 +846,174 @@ func TestHostsReachPgx(t *testing.T) {
 	if got := dialPlan(&c); !slices.Equal(got, []dialStep{{"/tmp:5432", "plain"}}) {
 		t.Errorf("socket with verify-full dials %v", got)
 	}
+}
+
+// TestConnectionExtraKeywords: ExtraKeywords reach pgx after ConnString and
+// the fields, an empty value quoted, so it hides the environment and the
+// home directory's defaults; the zero value writes what it always wrote.
+func TestConnectionExtraKeywords(t *testing.T) {
+	parse := func(o ConnectionOptions) *pgconn.Config {
+		t.Helper()
+		cfg, err := o.poolConfig()
+		if err != nil {
+			t.Fatalf("poolConfig(%+v): %v", o, err)
+		}
+		return &cfg.ConnConfig.Config
+	}
+	certFile, _, _ := testCertificate(t)
+	cert, err := os.ReadFile(certFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clearLibpqEnv(t)
+	for _, d := range []string{".postgresql", "postgresql"} { // the default root.crt, Unix and Windows
+		if err := os.MkdirAll(filepath.Join(os.Getenv("HOME"), d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(os.Getenv("HOME"), d, "root.crt"), string(cert))
+	}
+	t.Setenv("PGSSLROOTCERT", certFile)
+	c := parse(ConnectionOptions{Host: "h", SSLMode: SSLModeVerifyFull, ExtraKeywords: map[string]string{"sslrootcert": ""}})
+	if c.TLSConfig == nil || c.TLSConfig.RootCAs != nil {
+		t.Error("sslrootcert='': a root file was read, or TLS is off")
+	}
+
+	dir := t.TempDir()
+	users, stub := filepath.Join(dir, "users.conf"), filepath.Join(dir, "stub.conf")
+	writeFile(t, users, "[s]\ndbname=users-db\n")
+	writeFile(t, stub, "[s]\ndbname=stub-db\n")
+	t.Setenv("PGSERVICEFILE", users)
+	c = parse(ConnectionOptions{Host: "h", SSLMode: SSLModeDisable,
+		ExtraKeywords: map[string]string{"service": "s", "servicefile": stub, "search_path": "p", "target_session_attrs": "standby"}})
+	if c.Database != "stub-db" || c.RuntimeParams["search_path"] != "p" || targetSessionOf(c.ValidateConnect) != "standby" {
+		t.Errorf("service stub: dbname %q, search_path %q, target_session_attrs %s; want stub-db, p, standby",
+			c.Database, c.RuntimeParams["search_path"], targetSessionOf(c.ValidateConnect))
+	}
+
+	if s, err := (ConnectionOptions{ExtraKeywords: map[string]string{"database": "x"}}).ConnectionString(false); err != nil || s != "dbname=x" {
+		t.Errorf("ConnectionString with an ExtraKeywords database: %q, %v; want dbname=x", s, err)
+	}
+	if s, err := (ConnectionOptions{ConnString: "postgres://h/d", ExtraKeywords: map[string]string{"ssl": "true"}}).ConnectionString(false); err != nil || s != "host=h dbname=d sslmode=require" {
+		t.Errorf("ConnectionString with a URI and ExtraKeywords ssl=true: %q, %v; want sslmode=require", s, err)
+	}
+	if s, err := (ConnectionOptions{ConnString: "host=h user=bob", ExtraKeywords: map[string]string{"user": ""}}).ConnectionString(false); err != nil || s != "host=h user=bob" {
+		t.Errorf("ConnectionString with an empty ExtraKeywords user: %q, %v; want user=bob, as pgx drops it", s, err)
+	}
+
+	zero := ConnectionOptions{Host: "h", Database: "d", User: "u", Params: map[string]string{"work_mem": "1MB"}, ConnString: "sslmode=disable"}
+	for _, x := range []map[string]string{nil, {}} {
+		zero.ExtraKeywords = x
+		if s, err := zero.connString(); err != nil || s != "sslmode=disable dbname='d' host='h' user='u' work_mem='1MB'" {
+			t.Errorf("ExtraKeywords %v: %q, %v", x, s, err)
+		}
+	}
+
+	t.Run("malformed_key", func(t *testing.T) {
+		libpqFixture(t)
+		for _, o := range []ConnectionOptions{
+			{ExtraKeywords: map[string]string{"": "x"}},
+			{ExtraKeywords: map[string]string{"a=b": "x"}},
+			{ExtraKeywords: map[string]string{"a b": "x"}},
+			{ExtraKeywords: map[string]string{"a\tb": "x"}},
+			{ExtraKeywords: map[string]string{"a'b": "x"}},
+			{ExtraKeywords: map[string]string{`a"b`: "x"}},
+			{ExtraKeywords: map[string]string{"a\x00b": "x"}},
+			{Database: "d", ExtraKeywords: map[string]string{"dbname": "x"}},
+			{Database: "d", ExtraKeywords: map[string]string{"database": ""}},
+			{Password: "p", ExtraKeywords: map[string]string{"password": ""}},
+			{ExtraKeywords: map[string]string{"password": "x"}},
+			{Params: map[string]string{"search_path": "a"}, ExtraKeywords: map[string]string{"search_path": "b"}},
+			{ConnString: "postgres://h/d", SSLMode: SSLModeVerifyFull, ExtraKeywords: map[string]string{"ssl": "true"}},
+			{ExtraKeywords: map[string]string{"application_name": "a\x00"}},
+			{ExtraKeywords: map[string]string{"database": "x", "dbname": "y"}},
+		} {
+			_, err := o.poolConfig()
+			if !errors.Is(err, ErrInvalidRequest) || !strings.HasPrefix(err.Error(), "pgmo: connection options: ") || !strings.Contains(err.Error(), "ExtraKeywords") {
+				t.Errorf("%q: %v, want an invalid connection option", o.ExtraKeywords, err)
+			}
+		}
+		parse(ConnectionOptions{ExtraKeywords: map[string]string{"search_path": "p", "target_session_attrs": "standby"}})
+		parse(ConnectionOptions{ApplicationName: "a", ExtraKeywords: map[string]string{"HOST": "x"}})
+	})
+
+	t.Run("trailing_empty_value", func(t *testing.T) {
+		for _, tc := range []struct{ conn, key, want string }{
+			{"host=h application_name=", "application_name", defaultApplicationName},
+			{`host=h application_name=\`, "application_name", defaultApplicationName},
+			{"host=h dbname=", "database", ""},
+			{"host=h password= abc=", "password", "abc="},
+			{"host=h password = abc=", "password", "abc="},
+			{`host=h options=-c\ x=`, "options", "-c x="},
+		} {
+			c := parse(ConnectionOptions{ConnString: tc.conn, ExtraKeywords: map[string]string{"sslmode": "disable"}})
+			got := map[string]string{"database": c.Database, "password": c.Password}[tc.key]
+			if v, ok := c.RuntimeParams[tc.key]; ok {
+				got = v
+			}
+			if got != tc.want || c.TLSConfig != nil {
+				t.Errorf("%q: %s %q, TLS %v; want %q and sslmode=disable", tc.conn, tc.key, got, c.TLSConfig != nil, tc.want)
+			}
+		}
+		if s, err := (ConnectionOptions{ConnString: "host=h application_name="}).connString(); err != nil || s != "host=h application_name=" {
+			t.Errorf("nothing after: %q, %v; want the text unchanged", s, err)
+		}
+	})
+
+	t.Run("explicit_empty_password", func(t *testing.T) {
+		libpqFixture(t)
+		t.Setenv("PGPASSWORD", "env-pass")
+		o := ConnectionOptions{Host: "h", SSLMode: SSLModeDisable, ExtraKeywords: map[string]string{"password": ""}}
+		if got := resolve(t, o).Password; got != "file-pass" {
+			t.Errorf("password = %q, want the password file's", got)
+		}
+	})
+
+	t.Run("rebuild_drops_set_field", func(t *testing.T) {
+		for _, key := range []string{"dbname", "database"} {
+			f := startFakeServer(t, 170002)
+			o := f.options(t)
+			o.Database, o.ExtraKeywords = "", map[string]string{key: "d"}
+			s, err := Connect(testContext(t), o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(s.Close)
+			currentDatabase(t, s.DatabaseQuerier("other"))
+			if got := f.dbs(); !slices.Equal(got, []string{"d", "other"}) || !maps.Equal(o.ExtraKeywords, map[string]string{key: "d"}) {
+				t.Errorf("%s: sessions to %q, caller's map %v; want d then other, the map unchanged", key, got, o.ExtraKeywords)
+			}
+			if own := s.connectOpts; own.Database != "" || !maps.Equal(own.ExtraKeywords, map[string]string{key: "d"}) {
+				t.Errorf("%s: the Server's own options became Database %q, ExtraKeywords %v", key, own.Database, own.ExtraKeywords)
+			}
+		}
+
+	})
+
+	t.Run("sslpassword_masked", func(t *testing.T) {
+		o := ConnectionOptions{Host: "h", ExtraKeywords: map[string]string{"sslpassword": "key-pass"}}
+		for mask, want := range map[bool]string{true: "sslpassword=" + MaskedPassword, false: "sslpassword=key-pass"} {
+			if s, err := o.ConnectionString(mask); err != nil || !strings.Contains(s, want) || mask && strings.Contains(s, "key-pass") {
+				t.Errorf("ConnectionString(%v) = %q, %v; want it to hold %s", mask, s, err, want)
+			}
+		}
+		for _, c := range []struct {
+			connString, sslpassword string
+			leaks                   []string
+		}{
+			{"", "it's a secret", []string{"secret"}},
+			{"password=CANARY", "pass", []string{"CANARY", "pass"}},
+			{"", "on", []string{"c" + MaskedPassword}},
+		} {
+			o := ConnectionOptions{Host: "h", ConnString: c.connString, ExtraKeywords: map[string]string{"sslpassword": c.sslpassword, "connect_timeout": "x"}}
+			_, err := o.poolConfig()
+			if err == nil {
+				t.Fatalf("sslpassword %q: parsed", c.sslpassword)
+			}
+			for _, leak := range c.leaks {
+				if strings.Contains(strings.ReplaceAll(err.Error(), "password", ""), leak) {
+					t.Errorf("sslpassword %q, a failed parse: %v; want it without %q", c.sslpassword, err, leak)
+				}
+			}
+		}
+	})
 }

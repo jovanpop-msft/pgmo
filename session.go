@@ -94,12 +94,12 @@ func (s *Server) OpenSession(ctx context.Context, database string, h SessionHand
 	}
 	conn, err := pgx.ConnectConfig(ctx, cc)
 	if err != nil {
-		return nil, fmt.Errorf("pgmo: %s: %w", op, err)
+		return nil, fmt.Errorf("pgmo: %s: %w", op, s.opts.mapError(err))
 	}
 	if cfg.AfterConnect != nil {
 		if err := cfg.AfterConnect(ctx, conn); err != nil {
 			_ = conn.Close(ctx)
-			return nil, fmt.Errorf("pgmo: %s: %w", op, err)
+			return nil, fmt.Errorf("pgmo: %s: %w", op, s.opts.mapError(err))
 		}
 	}
 	return conn, nil
